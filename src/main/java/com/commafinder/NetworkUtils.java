@@ -10,6 +10,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 final class NetworkUtils {
 
@@ -29,21 +30,27 @@ final class NetworkUtils {
                 String ip = address.getHostAddress();
                 if (ip == null || address.isLoopbackAddress() || ip.contains(":")) continue;
                 if (isPrivateIpv4(ip)) {
-                    result.putIfAbsent(ip, networkLabel(interfaceName, ip, wifiSsid));
+                    String label = networkLabel(interfaceName, ip, wifiSsid);
+                    if (!isLocalSearchNetwork(result.get(ip))) result.put(ip, label);
                 }
             }
         }
         return result;
     }
 
-    static List<String> getScannableSubnets() throws SocketException {
+    static List<String> getScannableSubnets(Map<String, String> addresses) {
         List<String> result = new ArrayList<>();
-        for (var entry : getLocalIpv4Addresses("").entrySet()) {
-            if (entry.getValue().startsWith("VPN")) continue;
+        for (var entry : addresses.entrySet()) {
+            if (!isLocalSearchNetwork(entry.getValue())) continue;
             String subnet = subnetOf(entry.getKey());
             if (subnet != null && !result.contains(subnet)) result.add(subnet);
         }
+        Collections.sort(result);
         return result;
+    }
+
+    static boolean isLocalSearchNetwork(String label) {
+        return label != null && !"VPN".equals(label) && !"데이터".equals(label);
     }
 
     static String networkLabel(String interfaceName, String ip, String wifiSsid) {
@@ -51,14 +58,14 @@ final class NetworkUtils {
         if (name.contains("tun") || name.contains("tap")) {
             return "VPN";
         }
-        if (ip.startsWith("172.20.10.")) return "iPhone 핫스팟";
-        if (ip.startsWith("192.168.43.")) return "안드로이드 핫스팟";
-        if (name.contains("swlan") || name.contains("ap0")) return "핫스팟";
-        if (name.contains("rndis") || name.contains("usb")) return "USB테더링";
         if (name.contains("rmnet") || name.contains("ccmni")
                 || name.contains("pdp") || name.contains("cellular")) {
             return "데이터";
         }
+        if (ip.startsWith("172.20.10.")) return "iPhone 핫스팟";
+        if (ip.startsWith("192.168.43.")) return "안드로이드 핫스팟";
+        if (name.contains("swlan") || name.contains("ap0")) return "핫스팟";
+        if (name.contains("rndis") || name.contains("usb")) return "USB테더링";
         if (name.contains("wlan")) return "Wi-Fi" + wifiSsid;
         if (ip.startsWith("10.")) return "모바일데이터/핫스팟";
         return "기타";
@@ -93,15 +100,19 @@ final class NetworkUtils {
         if (parts.length != 4) return null;
 
         int[] result = new int[4];
-        try {
-            for (int i = 0; i < parts.length; i++) {
-                if (parts[i].isEmpty()) return null;
-                result[i] = Integer.parseInt(parts[i]);
-                if (result[i] < 0 || result[i] > 255) return null;
+        for (int i = 0; i < parts.length; i++) {
+            String part = parts[i];
+            if (part.isEmpty() || part.length() > 3
+                    || (part.length() > 1 && part.charAt(0) == '0')) return null;
+            int value = 0;
+            for (int j = 0; j < part.length(); j++) {
+                char digit = part.charAt(j);
+                if (digit < '0' || digit > '9') return null;
+                value = value * 10 + digit - '0';
             }
-            return result;
-        } catch (NumberFormatException ignored) {
-            return null;
+            if (value > 255) return null;
+            result[i] = value;
         }
+        return result;
     }
 }

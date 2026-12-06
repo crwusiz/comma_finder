@@ -1,10 +1,14 @@
 package com.commafinder;
 
 import android.annotation.SuppressLint;
+import android.content.ContentResolver;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.BadParcelableException;
 import android.os.Bundle;
+import android.os.Process;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.view.Gravity;
@@ -56,6 +60,7 @@ public class LocalWebActivity extends AppCompatActivity {
     private Button settingsButton;
     private ProgressBar progress;
     private ValueCallback<Uri[]> fileCallback;
+    private boolean filePickerPending;
     private String pageUrl;
     private String failureDetail;
     private LocalHttpProbe.Result probeResult;
@@ -66,7 +71,7 @@ public class LocalWebActivity extends AppCompatActivity {
     private final Runnable loadTimeout = () -> {
         if (!destroyed && !pageFailed && webView != null) {
             webView.stopLoading();
-            showFailure(getString(R.string.local_web_timeout));
+            showLoadFailure(getString(R.string.local_web_timeout));
         }
     };
 
@@ -82,11 +87,32 @@ public class LocalWebActivity extends AppCompatActivity {
             });
     private final ActivityResultLauncher<Intent> filePicker = registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(), result -> {
-                if (fileCallback == null) return;
-                fileCallback.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(
-                        result.getResultCode(), result.getData()));
+                filePickerPending = false;
+                ValueCallback<Uri[]> callback = fileCallback;
                 fileCallback = null;
+                if (callback == null) return;
+                Uri[] selected;
+                try {
+                    selected = checkedUploadUris(WebChromeClient.FileChooserParams.parseResult(
+                            result.getResultCode(), result.getData()));
+                } catch (SecurityException | BadParcelableException invalidPickerResult) {
+                    selected = null;
+                }
+                callback.onReceiveValue(selected);
             });
+
+    private Uri[] checkedUploadUris(Uri[] selected) {
+        if (selected == null) return null;
+        for (Uri uri : selected) {
+            if (uri == null || !ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())
+                    || uri.getHost() == null || (getPackageName() + ".updates").equals(uri.getHost())
+                    || checkUriPermission(uri, Process.myPid(), Process.myUid(),
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION) != PackageManager.PERMISSION_GRANTED) {
+                return null;
+            }
+        }
+        return selected;
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -102,6 +128,7 @@ public class LocalWebActivity extends AppCompatActivity {
         }
         pageUrl = target.rootUrl();
         if (savedInstanceState != null) {
+            filePickerPending = savedInstanceState.getBoolean("filePickerPending");
             String savedUrl = savedInstanceState.getString("pageUrl");
             if (target.isSameOrigin(savedUrl)) pageUrl = savedUrl;
         }
@@ -230,7 +257,7 @@ public class LocalWebActivity extends AppCompatActivity {
                 @Override
                 public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                     if (request.isForMainFrame()) {
-                        showFailure(error.getDescription() + " (" + error.getErrorCode() + ")");
+                        showLoadFailure(error.getDescription() + " (" + error.getErrorCode() + ")");
                     }
                 }
 
@@ -238,7 +265,7 @@ public class LocalWebActivity extends AppCompatActivity {
                 public void onReceivedHttpError(WebView view, WebResourceRequest request,
                                                 WebResourceResponse response) {
                     if (request.isForMainFrame()) {
-                        showFailure("HTTP " + response.getStatusCode() + " " + response.getReasonPhrase());
+                        showLoadFailure("HTTP " + response.getStatusCode() + " " + response.getReasonPhrase());
                     }
                 }
 
@@ -265,13 +292,19 @@ public class LocalWebActivity extends AppCompatActivity {
                 @Override
                 public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
                                                  FileChooserParams params) {
-                    if (fileCallback != null) fileCallback.onReceiveValue(null);
+                    // A picker result still belongs to its original WebView, even if its renderer died.
+                    if (filePickerPending) {
+                        callback.onReceiveValue(null);
+                        return true;
+                    }
+                    filePickerPending = true;
                     fileCallback = callback;
                     try {
                         filePicker.launch(params.createIntent());
                     } catch (RuntimeException noPicker) {
-                        fileCallback.onReceiveValue(null);
+                        filePickerPending = false;
                         fileCallback = null;
+                        callback.onReceiveValue(null);
                     }
                     return true;
                 }
@@ -313,7 +346,7 @@ public class LocalWebActivity extends AppCompatActivity {
         status.setText(R.string.local_web_loading);
         progress.setProgress(0);
         progress.setVisibility(View.VISIBLE);
-        startHttpProbe();
+        resetHttpProbe();
         scheduleLoadTimeout();
         webView.loadUrl(pageUrl);
     }
@@ -323,10 +356,21 @@ public class LocalWebActivity extends AppCompatActivity {
         content.postDelayed(loadTimeout, 15_000);
     }
 
-    private void startHttpProbe() {
-        int generation = ++probeGeneration;
+    private void resetHttpProbe() {
+        probeGeneration++;
         if (probeTask != null) probeTask.cancel(true);
+        probeTask = null;
         probeResult = null;
+    }
+
+    private void showLoadFailure(String detail) {
+        if (destroyed) return;
+        if (probeTask == null && LocalNetworkPermission.isGranted(this)) startHttpProbe();
+        showFailure(detail);
+    }
+
+    private void startHttpProbe() {
+        int generation = probeGeneration;
         String url = target.rootUrl();
         probeTask = probeExecutor.submit(() -> {
             LocalHttpProbe.Result result = LocalHttpProbe.check(url);
@@ -388,6 +432,7 @@ public class LocalWebActivity extends AppCompatActivity {
     @Override
     protected void onSaveInstanceState(@NonNull Bundle outState) {
         outState.putString("pageUrl", pageUrl);
+        outState.putBoolean("filePickerPending", filePickerPending);
         externalBrowserLauncher.saveState(outState);
         super.onSaveInstanceState(outState);
     }
@@ -396,8 +441,7 @@ public class LocalWebActivity extends AppCompatActivity {
     protected void onDestroy() {
         destroyed = true;
         if (externalBrowserLauncher != null) externalBrowserLauncher.destroy();
-        probeGeneration++;
-        if (probeTask != null) probeTask.cancel(true);
+        resetHttpProbe();
         probeExecutor.shutdownNow();
         if (content != null) content.removeCallbacks(loadTimeout);
         if (fileCallback != null) fileCallback.onReceiveValue(null);

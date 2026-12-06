@@ -2,6 +2,9 @@ package com.commafinder;
 
 import org.junit.Test;
 
+import java.util.List;
+import java.util.Map;
+
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
@@ -19,6 +22,9 @@ public class NetworkUtilsTest {
         assertFalse(NetworkUtils.isPrivateIpv4("8.8.8.8"));
         assertFalse(NetworkUtils.isPrivateIpv4("192.168.1"));
         assertFalse(NetworkUtils.isPrivateIpv4("192.168.1.999"));
+        assertFalse(NetworkUtils.isPrivateIpv4("+10.0.0.1"));
+        assertFalse(NetworkUtils.isPrivateIpv4("10.0.0.010"));
+        assertFalse(NetworkUtils.isPrivateIpv4("10.0.0.１"));
     }
 
     @Test
@@ -41,5 +47,17 @@ public class NetworkUtilsTest {
         assertEquals("핫스팟", NetworkUtils.networkLabel("swlan0", "172.18.1.1", ""));
         assertEquals("VPN", NetworkUtils.networkLabel("tun0", "172.18.1.2", ""));
         assertEquals("VPN", NetworkUtils.networkLabel("tap0", "172.18.1.2", ""));
+    }
+
+    @Test
+    public void searchesLocalInterfacesOnceAndSkipsCellularAndVpn() {
+        String cellular = NetworkUtils.networkLabel("rmnet0", "172.20.10.2", "");
+        assertEquals("데이터", cellular);
+        assertEquals(List.of("192.168.1", "192.168.2"), NetworkUtils.getScannableSubnets(Map.of(
+                "172.20.10.2", cellular,
+                "10.0.0.2", "VPN",
+                "192.168.1.2", "Wi-Fi",
+                "192.168.1.3", "USB테더링",
+                "192.168.2.1", "핫스팟")));
     }
 }

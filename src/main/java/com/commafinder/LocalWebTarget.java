@@ -15,7 +15,7 @@ final class LocalWebTarget {
     }
 
     static LocalWebTarget fromIp(String ip) {
-        if (!isCanonicalPrivateIpv4(ip)) {
+        if (!NetworkUtils.isPrivateIpv4(ip)) {
             throw new IllegalArgumentException("A canonical private IPv4 address is required");
         }
         return new LocalWebTarget(ip);
@@ -63,30 +63,4 @@ final class LocalWebTarget {
         }
     }
 
-    private static boolean isCanonicalPrivateIpv4(String ip) {
-        if (ip == null) return false;
-        String[] parts = ip.split("\\.", -1);
-        if (parts.length != 4) return false;
-
-        int[] octets = new int[4];
-        for (int i = 0; i < parts.length; i++) {
-            String part = parts[i];
-            if (part.isEmpty() || part.length() > 3
-                    || (part.length() > 1 && part.charAt(0) == '0')) {
-                return false;
-            }
-            int octet = 0;
-            for (int j = 0; j < part.length(); j++) {
-                char digit = part.charAt(j);
-                if (digit < '0' || digit > '9') return false;
-                octet = octet * 10 + digit - '0';
-            }
-            if (octet > 255) return false;
-            octets[i] = octet;
-        }
-
-        return octets[0] == 10
-                || (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31)
-                || (octets[0] == 192 && octets[1] == 168);
-    }
 }

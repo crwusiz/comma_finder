@@ -7,16 +7,21 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.SigningInfo;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.util.Log;
 
 import androidx.core.content.FileProvider;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -84,7 +89,6 @@ final class AppUpdater {
             request.addRequestHeader("User-Agent", "CommaFinder-App");
             long id = downloads.enqueue(request);
             preferences.edit().putLong("id", id).putString("file", filename)
-                    .putString("url", url).putString("version", version)
                     .putBoolean("auto_install", true).apply();
             listener.showMessage("업데이트 다운로드를 시작합니다. 완료되면 설치 화면이 열립니다.");
             refresh();
@@ -138,12 +142,18 @@ final class AppUpdater {
                 boolean alreadyInstalled = false;
                 if (status == DownloadManager.STATUS_SUCCESSFUL) {
                     if (apk == null || !apk.isFile()) throw new IOException("다운로드한 APK를 찾을 수 없습니다.");
-                    PackageInfo incoming = activity.getPackageManager().getPackageArchiveInfo(apk.getAbsolutePath(), 0);
+                    PackageManager packages = activity.getPackageManager();
+                    PackageInfo incoming = packages.getPackageArchiveInfo(
+                            apk.getAbsolutePath(), PackageManager.GET_SIGNING_CERTIFICATES);
                     if (incoming == null || !activity.getPackageName().equals(incoming.packageName)) {
                         throw new IOException("올바른 Comma Finder APK가 아닙니다.");
                     }
-                    PackageInfo current = activity.getPackageManager().getPackageInfo(activity.getPackageName(), 0);
+                    PackageInfo current = packages.getPackageInfo(
+                            activity.getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES);
                     alreadyInstalled = incoming.getLongVersionCode() <= current.getLongVersionCode();
+                    if (!alreadyInstalled && !hasCompatibleSigningInfo(current.signingInfo, incoming.signingInfo)) {
+                        throw new IOException("APK 서명이 현재 설치된 앱과 호환되지 않습니다.");
+                    }
                 }
                 boolean installed = alreadyInstalled;
                 post(token, id, () -> {
@@ -164,7 +174,7 @@ final class AppUpdater {
             } catch (Exception e) {
                 post(token, id, () -> {
                     listener.showMessage("업데이트 다운로드 실패: " + e.getMessage());
-                    listener.showState("다운로드 재시도", this::retry);
+                    listener.showState("업데이트 다시 확인", this::checkLatest);
                 });
             }
         });
@@ -182,8 +192,8 @@ final class AppUpdater {
         preferences.edit().putBoolean("auto_install", false).apply();
         try {
             if (!apk.isFile()) {
-                listener.showMessage("APK 파일이 없습니다. 다시 다운로드해 주세요.");
-                listener.showState("다운로드 재시도", this::retry);
+                listener.showMessage("APK 파일이 없습니다. 업데이트를 다시 확인해 주세요.");
+                listener.showState("업데이트 다시 확인", this::checkLatest);
                 return;
             }
             if (!activity.getPackageManager().canRequestPackageInstalls()) {
@@ -203,17 +213,38 @@ final class AppUpdater {
         }
     }
 
-    private void retry() {
-        String url = preferences.getString("url", "");
-        String version = preferences.getString("version", "");
+    private void checkLatest() {
         clear();
-        start(url, version);
+        listener.onIdle();
+    }
+
+    private static boolean hasCompatibleSigningInfo(SigningInfo installed, SigningInfo incoming) {
+        return installed != null && incoming != null
+                && hasCompatibleSigners(installed.getApkContentsSigners(), incoming.getApkContentsSigners(),
+                        incoming.getSigningCertificateHistory());
+    }
+
+    static <T> boolean hasCompatibleSigners(T[] installed, T[] incoming, T[] incomingHistory) {
+        if (installed == null || incoming == null || installed.length == 0 || incoming.length == 0) return false;
+        if (installed.length == 1 && incoming.length == 1) {
+            return installed[0].equals(incoming[0])
+                    || (incomingHistory != null && Arrays.asList(incomingHistory).contains(installed[0]));
+        }
+        // Android requires exactly the same set of signers for a multi-signed package.
+        return installed.length == incoming.length
+                && new HashSet<>(Arrays.asList(installed)).equals(new HashSet<>(Arrays.asList(incoming)));
     }
 
     private void clear() {
         long id = preferences.getLong("id", -1);
-        if (id != -1) downloads.remove(id);
         preferences.edit().clear().apply();
+        if (id != -1) {
+            try {
+                downloads.remove(id);
+            } catch (RuntimeException e) {
+                Log.w("AppUpdater", "Unable to remove the old download", e);
+            }
+        }
     }
 
     private static String downloadError(int reason) {

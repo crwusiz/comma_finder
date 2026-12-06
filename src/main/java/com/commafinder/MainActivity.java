@@ -90,7 +90,10 @@ public class MainActivity extends AppCompatActivity {
     private final ExecutorService backgroundExecutor = Executors.newCachedThreadPool();
     private Future<?> scanTask;
     private Future<?> ipDetectionTask;
+    private int ipDetectionGeneration;
+    private long networkHandle;
     private Future<?> updateCheckTask;
+    private int updateCheckGeneration;
     private AppUpdater appUpdater;
     private ExternalBrowserLauncher externalBrowserLauncher;
     private final ActivityResultLauncher<Intent> installPermissionLauncher =
@@ -103,6 +106,8 @@ public class MainActivity extends AppCompatActivity {
     private volatile boolean destroyed = false;
     private boolean resumed;
     private int pendingScanPort;
+    private String pendingDeviceIp;
+    private boolean autoConnectSingleResult;
     private boolean locationRequestInFlight;
     private boolean localNetworkRequestInFlight;
     private boolean waitingForLocalNetworkSettings;
@@ -114,13 +119,16 @@ public class MainActivity extends AppCompatActivity {
                     detectIP();
                 } else {
                     int requestedPort = pendingScanPort;
+                    String requestedIp = pendingDeviceIp;
                     pendingScanPort = 0;
+                    pendingDeviceIp = null;
                     showLocalNetworkPermissionRequired();
                     new AlertDialog.Builder(this)
                             .setTitle(R.string.local_network_permission_title)
                             .setMessage(R.string.local_network_permission_message)
                             .setPositiveButton(R.string.open_settings, (dialog, which) -> {
                                 pendingScanPort = requestedPort;
+                                pendingDeviceIp = requestedIp;
                                 waitingForLocalNetworkSettings = true;
                                 startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                                         Uri.parse("package:" + getPackageName())));
@@ -145,11 +153,16 @@ public class MainActivity extends AppCompatActivity {
         if (savedInstanceState != null) externalBrowserLauncher.restoreState(savedInstanceState);
         if (savedInstanceState != null) {
             pendingScanPort = savedInstanceState.getInt("pendingScanPort");
+            pendingDeviceIp = savedInstanceState.getString("pendingDeviceIp");
+            autoConnectSingleResult = savedInstanceState.getBoolean("autoConnectSingleResult");
             locationRequestInFlight = savedInstanceState.getBoolean("locationRequestInFlight");
             localNetworkRequestInFlight = savedInstanceState.getBoolean("localNetworkRequestInFlight");
             waitingForLocalNetworkSettings = savedInstanceState.getBoolean("waitingForLocalNetworkSettings");
             ArrayList<String> savedIps = savedInstanceState.getStringArrayList("foundIps");
             if (savedIps != null) foundIps.addAll(savedIps);
+            ArrayList<String> savedSubnets = savedInstanceState.getStringArrayList("mySubnets");
+            if (savedSubnets != null) mySubnets.addAll(savedSubnets);
+            networkHandle = savedInstanceState.getLong("networkHandle");
             currentPort = savedInstanceState.getInt("currentPort", 7000);
         } else {
             consumeScanIntent(getIntent());
@@ -203,6 +216,7 @@ public class MainActivity extends AppCompatActivity {
             waitingForLocalNetworkSettings = false;
             if (!LocalNetworkPermission.isGranted(this)) {
                 pendingScanPort = 0;
+                pendingDeviceIp = null;
                 showLocalNetworkPermissionRequired();
             }
         }
@@ -237,16 +251,22 @@ public class MainActivity extends AppCompatActivity {
         if (intent == null || !ACTION_SCAN_WEB.equals(intent.getAction())) return false;
         intent.setAction(null);
         pendingScanPort = 7000;
+        pendingDeviceIp = null;
+        autoConnectSingleResult = false;
         return true;
     }
 
     @Override
     protected void onSaveInstanceState(@NonNull Bundle outState) {
         outState.putInt("pendingScanPort", scanning ? currentPort : pendingScanPort);
+        outState.putString("pendingDeviceIp", pendingDeviceIp);
+        outState.putBoolean("autoConnectSingleResult", autoConnectSingleResult);
         outState.putBoolean("locationRequestInFlight", locationRequestInFlight);
         outState.putBoolean("localNetworkRequestInFlight", localNetworkRequestInFlight);
         outState.putBoolean("waitingForLocalNetworkSettings", waitingForLocalNetworkSettings);
         outState.putStringArrayList("foundIps", new ArrayList<>(foundIps));
+        outState.putStringArrayList("mySubnets", new ArrayList<>(mySubnets));
+        outState.putLong("networkHandle", networkHandle);
         outState.putInt("currentPort", currentPort);
         externalBrowserLauncher.saveState(outState);
         super.onSaveInstanceState(outState);
@@ -268,16 +288,13 @@ public class MainActivity extends AppCompatActivity {
     @Override
     public void onConfigurationChanged(@NonNull android.content.res.Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        List<String> savedSubnets = new ArrayList<>(mySubnets);
-        String savedLog   = tvLog    != null ? tvLog.getText().toString()     : null;
+        CharSequence savedLog = tvLog.getText();
         String savedStatus = tvStatus != null ? tvStatus.getText().toString() : null;
         int savedStatusColor = tvStatus != null ? tvStatus.getCurrentTextColor() : Color.WHITE;
         int savedProgress = progressBar != null ? progressBar.getProgress() : 0;
         int savedProgressMax = progressBar != null ? progressBar.getMax() : 254;
 
-        mySubnets.clear();
         buildUI();
-        mySubnets.addAll(savedSubnets);
 
         if (savedLog != null) tvLog.setText(savedLog);
         renderFoundDevices();
@@ -386,7 +403,7 @@ public class MainActivity extends AppCompatActivity {
         statusCard.addView(statusHeader);
 
         TextView statusGuide = makeText(
-                getString(R.string.scan_selection_guide),
+                getString(R.string.main_scan_guide),
                 13, COLOR_TEXT_SECONDARY, false);
         statusGuide.setPadding(0, dp(12), 0, dp(12));
         statusCard.addView(statusGuide);
@@ -478,6 +495,7 @@ public class MainActivity extends AppCompatActivity {
 
     private void checkForUpdates() {
         if (appUpdater.hasDownload()) return;
+        int generation = ++updateCheckGeneration;
         cancelTask(updateCheckTask);
         updateCheckTask = backgroundExecutor.submit(() -> {
             HttpURLConnection connection = null;
@@ -500,7 +518,7 @@ public class MainActivity extends AppCompatActivity {
 
                     JSONObject json = new JSONObject(sb.toString());
                     String tagName = json.getString("tag_name");
-                    final String remoteVersionName = tagName.replaceAll("[^0-9.]", "");
+                    final String remoteVersionName = VersionUtils.releaseVersion(tagName);
 
                     String apkUrl = null;
                     JSONArray assets = json.getJSONArray("assets");
@@ -517,7 +535,7 @@ public class MainActivity extends AppCompatActivity {
                             getCurrentVersionName(), remoteVersionName);
 
                     postToMain(() -> {
-                        if (appUpdater.hasDownload()) return;
+                        if (generation != updateCheckGeneration || appUpdater.hasDownload()) return;
                         if (updateAvailable) {
                             if (finalApkUrl == null) {
                                 showUpdateAction("업데이트 준비 중", null);
@@ -531,11 +549,15 @@ public class MainActivity extends AppCompatActivity {
                         }
                     });
                 } else {
-                    postToMain(this::showCurrentVersionBadge);
+                    postToMain(() -> {
+                        if (generation == updateCheckGeneration) showCurrentVersionBadge();
+                    });
                 }
             } catch (Exception e) {
                 if (!Thread.currentThread().isInterrupted()) {
-                    postToMain(this::showCurrentVersionBadge);
+                    postToMain(() -> {
+                        if (generation == updateCheckGeneration) showCurrentVersionBadge();
+                    });
                 }
             } finally {
                 if (connection != null) connection.disconnect();
@@ -568,11 +590,21 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void detectIP() {
+        int generation = ++ipDetectionGeneration;
         cancelTask(ipDetectionTask);
         ipDetectionTask = backgroundExecutor.submit(() -> {
+            long detectedNetwork = activeNetworkHandle();
             LinkedHashMap<String, String> ipMap = getAllLocalIPsWithLabel();
 
             postToMain(() -> {
+                if (generation != ipDetectionGeneration) return;
+                List<String> subnets = NetworkUtils.getScannableSubnets(ipMap);
+                if (networkHandle != detectedNetwork || !mySubnets.equals(subnets)) {
+                    clearStaleNetworkResults();
+                }
+                networkHandle = detectedNetwork;
+                mySubnets.clear();
+                mySubnets.addAll(subnets);
                 List<String> ips = new ArrayList<>(ipMap.keySet());
 
                 StringBuilder newTextBuilder = new StringBuilder();
@@ -582,7 +614,7 @@ public class MainActivity extends AppCompatActivity {
                 String newText = newTextBuilder.toString().trim();
 
                 if (lastDetectedIpString.equals(newText) && !mySubnets.isEmpty()) {
-                    continuePendingScan();
+                    continuePendingAction();
                     return;
                 }
 
@@ -590,7 +622,6 @@ public class MainActivity extends AppCompatActivity {
                 lastDetectedIpString = newText;
 
                 ipListContainer.removeAllViews();
-                mySubnets.clear();
 
                 if (!ips.isEmpty()) {
                     TableLayout table = new TableLayout(MainActivity.this);
@@ -598,11 +629,6 @@ public class MainActivity extends AppCompatActivity {
 
                     for (String ip : ips) {
                         String label = ipMap.get(ip);
-
-                        if (label != null && !label.startsWith("VPN")) {
-                            String subnet = NetworkUtils.subnetOf(ip);
-                            if (subnet != null && !mySubnets.contains(subnet)) mySubnets.add(subnet);
-                        }
 
                         TableRow row = new TableRow(MainActivity.this);
 
@@ -633,13 +659,13 @@ public class MainActivity extends AppCompatActivity {
                     for (String ip : ips) {
                         String label = ipMap.get(ip);
                         appendLog("현재 IP: [" + label + "] " + ip, "#4FC3F7");
-                        if (label != null && label.startsWith("VPN")) appendLog(" └ 이 대역은 스캔에서 제외됩니다.", "#555555");
+                        if (!NetworkUtils.isLocalSearchNetwork(label)) appendLog(" └ 이 대역은 스캔에서 제외됩니다.", "#555555");
                     }
                 } else {
                     ipListContainer.addView(makeText("IP 감지 실패", 15, COLOR_ERROR, true));
                     appendLog("IP 감지 실패 — Wi-Fi 연결 확인", "#FF6B35");
                 }
-                continuePendingScan();
+                continuePendingAction();
             });
         });
     }
@@ -699,12 +725,24 @@ public class MainActivity extends AppCompatActivity {
 
     private void startScan(int targetPort) {
         pendingScanPort = targetPort;
-        continuePendingScan();
+        pendingDeviceIp = null;
+        autoConnectSingleResult = true;
+        detectIP();
     }
 
-    private void continuePendingScan() {
-        if (!resumed || pendingScanPort == 0 || scanning || locationRequestInFlight
+    private void continuePendingAction() {
+        if (!resumed || scanning || locationRequestInFlight
                 || localNetworkRequestInFlight || waitingForLocalNetworkSettings) return;
+        if (pendingDeviceIp != null) {
+            String ip = pendingDeviceIp;
+            pendingDeviceIp = null;
+            if (LocalNetworkPermission.isGranted(this)) {
+                setStatus(getString(R.string.scan_result_count, foundIps.size()), COLOR_PRIMARY, COLOR_PRIMARY_DARK);
+                openFoundDevice(ip, currentPort);
+            }
+            return;
+        }
+        if (pendingScanPort == 0) return;
         if (!LocalNetworkPermission.isGranted(this)) {
             localNetworkRequestInFlight = true;
             localNetworkPermissionLauncher.launch(LocalNetworkPermission.PERMISSION);
@@ -712,7 +750,11 @@ public class MainActivity extends AppCompatActivity {
         }
         int targetPort = pendingScanPort;
         pendingScanPort = 0;
-        if (mySubnets.isEmpty()) { appendLog("IP 대역을 먼저 감지해야 합니다", "#FF6B35"); return; }
+        if (mySubnets.isEmpty()) {
+            setStatus("검색할 네트워크 없음", COLOR_ERROR, "#3B201D");
+            appendLog("Wi-Fi 또는 테더링 연결을 확인한 뒤 다시 검색하세요.", COLOR_ERROR);
+            return;
+        }
         scanning = true;
         foundIps.clear();
         renderFoundDevices();
@@ -728,7 +770,8 @@ public class MainActivity extends AppCompatActivity {
 
         setStatus("검색 중 · " + targetPort, COLOR_INFO, "#142633");
         tvLog.setText("");
-        appendLog(getString(R.string.scan_selection_guide), COLOR_TEXT_SECONDARY);
+        appendLog(getString(autoConnectSingleResult ? R.string.main_scan_guide : R.string.scan_selection_guide),
+                COLOR_TEXT_SECONDARY);
 
         for (String s : subnets)
             appendLog(String.format(Locale.getDefault(), "스캔: %s.1~254 (포트 %d)", s, currentPort), "#4FC3F7");
@@ -757,6 +800,11 @@ public class MainActivity extends AppCompatActivity {
         });
 
         postForScan(generation, () -> {
+            if (networkHandle != activeNetworkHandle()) {
+                clearStaleNetworkResults();
+                detectIP();
+                return;
+            }
             scanning = false;
             activeScanner = null;
             if (!LocalNetworkPermission.isGranted(this)) showLocalNetworkPermissionRequired();
@@ -768,6 +816,22 @@ public class MainActivity extends AppCompatActivity {
 
     private void stopScan() {
         cancelScan(true);
+    }
+
+    private long activeNetworkHandle() {
+        Network active = getSystemService(ConnectivityManager.class).getActiveNetwork();
+        return active == null ? 0 : active.getNetworkHandle();
+    }
+
+    private void clearStaleNetworkResults() {
+        pendingDeviceIp = null;
+        if (!scanning && foundIps.isEmpty()) return;
+        cancelScan(false);
+        foundIps.clear();
+        renderFoundDevices();
+        resetScanButtons();
+        progressBar.setProgress(0);
+        setStatus("네트워크 변경 · 다시 검색", COLOR_TEXT_SECONDARY, COLOR_SURFACE_RAISED);
     }
 
     private void cancelScan(boolean updateUi) {
@@ -826,6 +890,9 @@ public class MainActivity extends AppCompatActivity {
         appendLog(getString(R.string.scan_results_summary, foundIps.size(), currentPort), COLOR_PRIMARY);
         for (String ip : foundIps) appendLog(ip + ":" + currentPort, COLOR_INFO);
         if (currentPort == 7000) appendLog(getString(R.string.browser_connection_help), COLOR_TEXT_SECONDARY);
+        if (autoConnectSingleResult && foundIps.size() == 1) {
+            openFoundDevice(foundIps.get(0), currentPort);
+        }
     }
 
     private void renderFoundDevices() {
@@ -861,9 +928,18 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private boolean canOpenFoundDevice(String ip, int port) {
+        if (!resumed || scanning || pendingScanPort != 0 || port != currentPort || !foundIps.contains(ip)) return false;
+        if (networkHandle == activeNetworkHandle()) return true;
+        clearStaleNetworkResults();
+        detectIP();
+        return false;
+    }
+
     private void openFoundDevice(String ip, int port) {
-        if (!resumed || scanning || port != currentPort || !foundIps.contains(ip)) return;
+        if (!canOpenFoundDevice(ip, port)) return;
         if (!LocalNetworkPermission.isGranted(this)) {
+            pendingDeviceIp = ip;
             showLocalNetworkPermissionRequired();
             if (!localNetworkRequestInFlight && !locationRequestInFlight) {
                 localNetworkRequestInFlight = true;
@@ -902,7 +978,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void openBrowser(String ip, int port) {
-        if (!resumed || scanning || port != currentPort || !foundIps.contains(ip)) return;
+        if (!canOpenFoundDevice(ip, port)) return;
         String url = "http://" + ip + ":" + port + "/";
         externalBrowserLauncher.open(url);
     }

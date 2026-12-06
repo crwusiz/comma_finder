@@ -15,8 +15,9 @@
     <string name="found_address_action">%1$s:%2$d 앱에서 연결. 길게 누르면 외부 브라우저를 선택합니다.</string>
     <string name="browser_connection_help">목록에서 IP를 선택하면 앱 안에서 연결합니다. IP를 길게 누르면 외부 브라우저를 선택할 수 있습니다.</string>
     <string name="scan_selection_guide">현재 네트워크를 모두 검색한 뒤 연결할 IP를 목록에서 선택하세요.</string>
+    <string name="main_scan_guide">아래 버튼으로 검색하면 기기가 한 대일 때 자동으로 연결합니다. 여러 대면 목록에서 선택하세요.</string>
     <string name="scan_result_count">검색 완료 · %1$d개</string>
-    <string name="scan_results_summary">포트 %2$d 열린 기기 %1$d개 · IP를 선택하세요</string>
+    <string name="scan_results_summary">포트 %2$d 열린 기기 %1$d개</string>
     <string name="scan_connect_web">앱에서 연결 ›</string>
     <string name="scan_connect_ssh">SSH 연결 ›</string>
     <string name="external_browser_notice">외부 브라우저는 해당 앱의 주변 기기 권한과 연결 설정을 사용합니다. 연결이 안 되면 앱 내부 화면을 이용해 주세요.</string>

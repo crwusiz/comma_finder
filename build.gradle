@@ -2,7 +2,7 @@ plugins {
     id 'com.android.application'
 }
 
-def appVersionCode = 176
+def appVersionCode = 177
 def appVersionName = String.format(
         Locale.ROOT,
         "%d.%02d",
@@ -108,7 +108,7 @@ androidComponents {
 dependencies {
     implementation 'androidx.appcompat:appcompat:1.8.0'
 
-    implementation 'com.github.mwiede:jsch:2.28.8'
+    implementation 'com.github.mwiede:jsch:2.28.9'
     implementation 'com.google.code.gson:gson:2.15.0'
     testImplementation 'junit:junit:4.13.2'
 }

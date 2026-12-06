@@ -34,25 +34,28 @@ import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
 
 import com.google.gson.Gson;
-import com.google.gson.reflect.TypeToken;
+import com.commafinder.SshMacroFile.MacroItem;
 import com.jcraft.jsch.ChannelExec;
 import com.jcraft.jsch.ChannelShell;
+import com.jcraft.jsch.HostKey;
 import com.jcraft.jsch.JSch;
+import com.jcraft.jsch.JSchChangedHostKeyException;
+import com.jcraft.jsch.JSchUnknownHostKeyException;
 import com.jcraft.jsch.Session;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
-import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
-import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -66,9 +69,6 @@ public class SshTerminalActivity extends AppCompatActivity {
 
     private static final String TAG = "SshTerminal";
     private static final int MAX_CONSOLE_CHARS = 200_000;
-    private static final int MAX_MACRO_COUNT = 100;
-    private static final int MAX_MACRO_LABEL_LENGTH = 100;
-    private static final int MAX_MACRO_COMMAND_LENGTH = 10_000;
     private static final float KEYBOARD_COLUMN_COUNT = 10.0f;
     private static final int KEYBOARD_KEY_HEIGHT_DP = 48;
     private static final int KEYBOARD_KEY_GAP_DP = 2;
@@ -78,9 +78,6 @@ public class SshTerminalActivity extends AppCompatActivity {
     private static final String DEFAULT_KEY_FILE_NAME = "id_rsa_current";
     private static final String DEFAULT_KEY_STAGING_FILE_NAME = "id_rsa_staging";
     private static final String DEFAULT_KEY_ASSET_NAME = "id_rsa.pem";
-    private static final String TMUX_DETACH_COMMAND = "`d";
-    private static final String TMUX_CLOSE_LEGACY_COMMAND = "`x";
-    private static final String TMUX_CLOSE_COMMAND = "`xy\n";
     private static final Pattern OSC_PATTERN =
             Pattern.compile("\u001B].*?(?:\u0007|\u001B\\\\)");
     private static final Pattern CHARSET_PATTERN =
@@ -91,12 +88,14 @@ public class SshTerminalActivity extends AppCompatActivity {
             Pattern.compile("\u001B\\[([0-9;?=<>]*)([a-zA-Z])");
 
     private String targetIp;
+    private AlertDialog hostKeyDialog;
+    private int keySelectionGeneration;
 
     private TextView tvStatusIcon;
     private TextView tvTitle;
     private TextView tvConsole;
     private ScrollView scrollConsole;
-    private FrameLayout reconnectOverlay;
+    private TextView reconnectButton;
     private EditText etInput;
     private LinearLayout macroContainer;
 
@@ -161,6 +160,7 @@ public class SshTerminalActivity extends AppCompatActivity {
     private volatile OutputStream outStream;
     private final ExecutorService connectionExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService commandExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService fileImportExecutor = Executors.newSingleThreadExecutor();
     private final ScheduledExecutorService tmuxStateExecutor = Executors.newSingleThreadScheduledExecutor();
     private final AtomicInteger connectionGeneration = new AtomicInteger();
     private volatile boolean destroyed;
@@ -200,26 +200,19 @@ public class SshTerminalActivity extends AppCompatActivity {
     private ActivityResultLauncher<Intent> macroImportLauncher;
 
     private final List<MacroItem> macroList = new ArrayList<>();
+    private int macroRevision;
     private static final String PREF_MACROS = "MacroPrefs";
     private static final String KEY_MACROS_JSON = "macros_json";
-
-    private static class MacroItem {
-        String label;
-        String command;
-        boolean isByte;
-
-        MacroItem(String label, String command, boolean isByte) {
-            this.label = label;
-            this.command = command;
-            this.isByte = isByte;
-        }
-    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         targetIp = getIntent().getStringExtra("IP");
-        if (targetIp == null) targetIp = "127.0.0.1";
+        if (!NetworkUtils.isPrivateIpv4(targetIp)) {
+            Toast.makeText(this, R.string.local_web_invalid_address, Toast.LENGTH_SHORT).show();
+            finish();
+            return;
+        }
 
         keyPickerLauncher = registerForActivityResult(
                 new ActivityResultContracts.StartActivityForResult(),
@@ -227,22 +220,8 @@ public class SshTerminalActivity extends AppCompatActivity {
                     if (result.getResultCode() == RESULT_OK && result.getData() != null) {
                         Uri uri = result.getData().getData();
                         if (uri == null) return;
-                        try {
-                            InputStream selectedInput = getContentResolver().openInputStream(uri);
-                            if (selectedInput == null) return;
-                            try (InputStream input = selectedInput;
-                                 FileOutputStream output = openFileOutput(CUSTOM_KEY_FILE_NAME, MODE_PRIVATE)) {
-                                copy(input, output);
-                            }
-
-                            getSharedPreferences(PREF_NAME, MODE_PRIVATE).edit().putBoolean(KEY_USE_CUSTOM_KEY, true).apply();
-                            Toast.makeText(this, "사용자 키 등록 완료! 다시 접속합니다.", Toast.LENGTH_SHORT).show();
-
-                            reconnectSSH();
-                        } catch (Exception e) {
-                            Log.e(TAG, "Key import error", e);
-                            Toast.makeText(this, "키 등록 실패: " + e.getMessage(), Toast.LENGTH_SHORT).show();
-                        }
+                        int selection = ++keySelectionGeneration;
+                        fileImportExecutor.execute(() -> importCustomKey(uri, selection));
                     }
                 }
         );
@@ -275,31 +254,8 @@ public class SshTerminalActivity extends AppCompatActivity {
                     if (result.getResultCode() == RESULT_OK && result.getData() != null) {
                         Uri uri = result.getData().getData();
                         if (uri == null) return;
-                        try {
-                            StringBuilder sb = new StringBuilder();
-                            try (InputStream input = getContentResolver().openInputStream(uri)) {
-                                if (input == null) return;
-                                byte[] buffer = new byte[1024];
-                                int length;
-                                while ((length = input.read(buffer)) != -1) {
-                                    sb.append(new String(buffer, 0, length, StandardCharsets.UTF_8));
-                                }
-                            }
-
-                            String jsonString = sb.toString();
-                            Type type = new TypeToken<ArrayList<MacroItem>>(){}.getType();
-                            List<MacroItem> imported = new Gson().fromJson(jsonString, type);
-
-                            macroList.clear();
-                            addValidMacros(imported);
-
-                            saveMacros();
-                            refreshMacroUI();
-                            Toast.makeText(this, "매크로 가져오기 완료!", Toast.LENGTH_SHORT).show();
-                        } catch (Exception e) {
-                            Log.e(TAG, "Macro import error", e);
-                            Toast.makeText(this, "가져오기 실패 (잘못된 파일)", Toast.LENGTH_SHORT).show();
-                        }
+                        int revision = ++macroRevision;
+                        fileImportExecutor.execute(() -> importMacros(uri, revision));
                     }
                 }
         );
@@ -311,8 +267,6 @@ public class SshTerminalActivity extends AppCompatActivity {
     }
 
     private void buildUI() {
-        FrameLayout screenContainer = new FrameLayout(this);
-
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.parseColor("#0A0A0A"));
@@ -415,6 +369,8 @@ public class SshTerminalActivity extends AppCompatActivity {
         scrollConsole.addView(tvConsole);
         root.addView(scrollConsole);
         root.addView(vSpace(10));
+        reconnectButton = makeReconnectButton();
+        root.addView(reconnectButton);
 
         inputLayout = new LinearLayout(this);
         inputLayout.setOrientation(LinearLayout.HORIZONTAL);
@@ -529,15 +485,12 @@ public class SshTerminalActivity extends AppCompatActivity {
         root.addView(customKeyboardLayout);
 
         refreshMacroUI();
-        screenContainer.addView(root);
+        setContentView(root);
+    }
 
-        reconnectOverlay = new FrameLayout(this);
-        reconnectOverlay.setBackgroundColor(Color.parseColor("#88000000"));
-        reconnectOverlay.setClickable(true);
-        reconnectOverlay.setFocusable(true);
-        reconnectOverlay.setVisibility(View.GONE);
-
+    private TextView makeReconnectButton() {
         TextView reconnectButton = new TextView(this);
+        reconnectButton.setVisibility(View.GONE);
         reconnectButton.setText("↻ 재접속");
         reconnectButton.setTextColor(Color.parseColor("#FFCA28"));
         reconnectButton.setTextSize(20f);
@@ -553,16 +506,7 @@ public class SshTerminalActivity extends AppCompatActivity {
         reconnectButton.setBackground(reconnectBackground);
         reconnectButton.setOnClickListener(v -> reconnectSSH());
 
-        FrameLayout.LayoutParams reconnectParams = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                android.view.Gravity.CENTER);
-        reconnectOverlay.addView(reconnectButton, reconnectParams);
-        screenContainer.addView(reconnectOverlay, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT));
-
-        setContentView(screenContainer);
+        return reconnectButton;
     }
 
     private void toggleKeyboard(boolean show) {
@@ -768,18 +712,18 @@ public class SshTerminalActivity extends AppCompatActivity {
                 case "CONNECTING":
                     isSshConnected = false;
                     tvStatusIcon.setText("🟡");
-                    if (reconnectOverlay != null) reconnectOverlay.setVisibility(View.GONE);
+                    reconnectButton.setVisibility(View.GONE);
                     break;
                 case "CONNECTED":
                     isSshConnected = true;
                     tvStatusIcon.setText("🟢");
-                    if (reconnectOverlay != null) reconnectOverlay.setVisibility(View.GONE);
+                    reconnectButton.setVisibility(View.GONE);
                     break;
                 case "DISCONNECTED":
                     isSshConnected = false;
                     setTmuxMode(false);
                     tvStatusIcon.setText("🔴");
-                    if (reconnectOverlay != null) reconnectOverlay.setVisibility(View.VISIBLE);
+                    reconnectButton.setVisibility(View.VISIBLE);
                     break;
             }
             updateMacroAvailability();
@@ -843,6 +787,7 @@ public class SshTerminalActivity extends AppCompatActivity {
         });
 
         builder.setNegativeButton("기본 키로 초기화", (dialog, which) -> {
+            keySelectionGeneration++;
             if (!clearDefaultKeyCache()) {
                 Toast.makeText(this, "저장된 기본 키를 삭제하지 못했습니다.", Toast.LENGTH_SHORT).show();
                 return;
@@ -854,6 +799,45 @@ public class SshTerminalActivity extends AppCompatActivity {
 
         builder.setNeutralButton("취소", null);
         builder.show();
+    }
+
+    private void importCustomKey(Uri uri, int selection) {
+        Path staged = null;
+        try {
+            try (InputStream input = getContentResolver().openInputStream(uri)) {
+                if (input == null) throw new IOException("선택한 파일을 열 수 없습니다.");
+                staged = SshKeyFile.stage(input, getCacheDir().toPath());
+            }
+            Path validated = staged;
+            runOnUiThread(() -> {
+                try {
+                    if (destroyed || isFinishing() || selection != keySelectionGeneration) return;
+                    SshKeyFile.install(validated, new File(getFilesDir(), CUSTOM_KEY_FILE_NAME).toPath());
+                    getSharedPreferences(PREF_NAME, MODE_PRIVATE).edit().putBoolean(KEY_USE_CUSTOM_KEY, true).apply();
+                    Toast.makeText(this, "사용자 키 등록 완료! 다시 접속합니다.", Toast.LENGTH_SHORT).show();
+                    reconnectSSH();
+                } catch (IOException e) {
+                    Toast.makeText(this, "키 저장 실패: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                } finally {
+                    discardStagedKey(validated);
+                }
+            });
+        } catch (Exception e) {
+            if (staged != null) discardStagedKey(staged);
+            runOnUiThread(() -> {
+                if (!destroyed && !isFinishing() && selection == keySelectionGeneration) {
+                    Toast.makeText(this, "키 등록 실패: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+    }
+
+    private static void discardStagedKey(Path staged) {
+        try {
+            Files.deleteIfExists(staged);
+        } catch (IOException failure) {
+            Log.w(TAG, "Could not remove staged SSH key", failure);
+        }
     }
 
     private void reconnectSSH() {
@@ -871,144 +855,20 @@ public class SshTerminalActivity extends AppCompatActivity {
 
     private void loadMacros() {
         SharedPreferences prefs = getSharedPreferences(PREF_MACROS, Context.MODE_PRIVATE);
-        String jsonString = prefs.getString(KEY_MACROS_JSON, null);
-        macroList.clear();
-
-        if (jsonString != null) {
-            try {
-                Type type = new TypeToken<ArrayList<MacroItem>>(){}.getType();
-                List<MacroItem> loaded = new Gson().fromJson(jsonString, type);
-                addValidMacros(loaded);
-            } catch (Exception e) {
-                Log.e(TAG, "Gson Parse Error", e);
-            }
-        }
-
-        boolean changed = false;
-
-        boolean hasTmux = false;
-        for (MacroItem item : macroList) {
-            if ("tmux a".equalsIgnoreCase(item.label)) {
-                hasTmux = true;
-                if (!item.command.contains("status off")) {
-                    item.command = "tmux set status off\ntmux a\n";
-                    changed = true;
-                }
-                break;
-            }
-        }
-        if (!hasTmux) {
-            macroList.add(0, new MacroItem("tmux a", "tmux set status off\ntmux a\n", false));
-            changed = true;
-        }
-
-        boolean hasDetach = false;
-        for (MacroItem item : macroList) {
-            if (TMUX_DETACH_COMMAND.equals(item.command)) {
-                hasDetach = true;
-                if (!"세션 분리".equals(item.label)) {
-                    item.label = "세션 분리";
-                    changed = true;
-                }
-                break;
-            }
-        }
-        if (!hasDetach) {
-            macroList.add(1, new MacroItem("세션 분리", TMUX_DETACH_COMMAND, false));
-            changed = true;
-        }
-
-        boolean hasClose = false;
-        for (MacroItem item : macroList) {
-            if (TMUX_CLOSE_LEGACY_COMMAND.equals(item.command)
-                    || TMUX_CLOSE_COMMAND.equals(item.command)) {
-                hasClose = true;
-                if (!TMUX_CLOSE_COMMAND.equals(item.command)) {
-                    item.command = TMUX_CLOSE_COMMAND;
-                    changed = true;
-                }
-                if (!"세션 종료".equals(item.label)) {
-                    item.label = "세션 종료";
-                    changed = true;
-                }
-                break;
-            }
-        }
-        if (!hasClose) {
-            macroList.add(2, new MacroItem("세션 종료", TMUX_CLOSE_COMMAND, false));
-            changed = true;
-        }
-
-        boolean hasCtrlC = false;
-        for (MacroItem item : macroList) {
-            if (item.isByte && "3".equals(item.command)) {
-                hasCtrlC = true;
-                break;
-            }
-        }
-        if (!hasCtrlC) {
-            macroList.add(new MacroItem("Ctrl+C", "3", true));
-            changed = true;
-        }
-
-        boolean hasReboot = false;
-        for (MacroItem item : macroList) {
-            if ("sudo reboot\n".equals(item.command) || "sudo reboot".equals(item.command)) {
-                hasReboot = true;
-                if (!"reboot".equals(item.label)) {
-                    item.label = "reboot";
-                    changed = true;
-                }
-                break;
-            }
-        }
-        if (!hasReboot) {
-            macroList.add(new MacroItem("reboot", "sudo reboot\n", false));
-            changed = true;
-        }
-
-        boolean hasClear = false;
-        for (MacroItem item : macroList) {
-            if ("clear\n".equals(item.command) || "clear".equals(item.command)) {
-                hasClear = true;
-                if (!"clear".equals(item.label)) {
-                    item.label = "clear";
-                    changed = true;
-                }
-                break;
-            }
-        }
-        if (!hasClear) {
-            macroList.add(new MacroItem("clear", "clear\n", false));
-            changed = true;
-        }
-
-        if (changed) saveMacros();
-    }
-
-    private void addValidMacros(List<MacroItem> items) {
-        if (items == null) return;
-        for (MacroItem item : items) {
-            if (macroList.size() >= MAX_MACRO_COUNT) break;
-            if (item == null || item.label == null || item.command == null) continue;
-            item.label = item.label.trim();
-            if (item.label.isEmpty()
-                    || item.label.length() > MAX_MACRO_LABEL_LENGTH
-                    || item.command.length() > MAX_MACRO_COMMAND_LENGTH) {
-                continue;
-            }
-            if (item.isByte) {
-                try {
-                    Byte.parseByte(item.command);
-                } catch (NumberFormatException invalidByte) {
-                    continue;
-                }
-            }
-            macroList.add(item);
+        String json = prefs.getString(KEY_MACROS_JSON, null);
+        try {
+            List<MacroItem> restored = SshMacroFile.readStored(json);
+            boolean migrated = SshMacroFile.migrateLegacyCommands(restored);
+            macroList.clear();
+            macroList.addAll(restored);
+            if (json == null || migrated) saveMacros();
+        } catch (IOException | IllegalStateException e) {
+            Log.e(TAG, "Could not read saved macros", e);
         }
     }
 
     private void saveMacros() {
+        macroRevision++;
         try {
             String jsonString = new Gson().toJson(macroList);
             SharedPreferences prefs = getSharedPreferences(PREF_MACROS, Context.MODE_PRIVATE);
@@ -1030,6 +890,30 @@ public class SshTerminalActivity extends AppCompatActivity {
         Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
         intent.setType("*/*");
         macroImportLauncher.launch(intent);
+    }
+
+    private void importMacros(Uri uri, int revision) {
+        try {
+            InputStream input = getContentResolver().openInputStream(uri);
+            if (input == null) throw new IOException("선택한 파일을 열 수 없습니다.");
+            List<MacroItem> imported = SshMacroFile.read(input);
+            SshMacroFile.migrateLegacyCommands(imported);
+            String json = new Gson().toJson(imported);
+            runOnUiThread(() -> {
+                if (destroyed || isFinishing() || revision != macroRevision) return;
+                getSharedPreferences(PREF_MACROS, MODE_PRIVATE).edit().putString(KEY_MACROS_JSON, json).apply();
+                macroList.clear();
+                macroList.addAll(imported);
+                refreshMacroUI();
+                Toast.makeText(this, "매크로 가져오기 완료!", Toast.LENGTH_SHORT).show();
+            });
+        } catch (Exception e) {
+            runOnUiThread(() -> {
+                if (!destroyed && !isFinishing() && revision == macroRevision) {
+                    Toast.makeText(this, "매크로 가져오기 실패. JSON 파일을 확인하세요.", Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
     }
 
     private void refreshMacroUI() {
@@ -1190,6 +1074,7 @@ public class SshTerminalActivity extends AppCompatActivity {
     }
 
     private void showMacroDialog(final int position) {
+        macroRevision++;
         boolean isEdit = (position >= 0);
         LinearLayout layout = new LinearLayout(this);
         final EditText etLabel = new EditText(this);
@@ -1255,9 +1140,16 @@ public class SshTerminalActivity extends AppCompatActivity {
                 cmd = macroList.get(position).command;
             }
 
+            MacroItem previous = isEdit ? macroList.get(position) : null;
+            String limitError = SshMacroFile.editLimitError(macroList.size(), previous, label, cmd);
+            if (limitError != null) {
+                Toast.makeText(this, limitError, Toast.LENGTH_SHORT).show();
+                return;
+            }
+
             if (isEdit) {
-                macroList.get(position).label = label;
-                macroList.get(position).command = cmd;
+                previous.label = label;
+                previous.command = cmd;
             } else {
                 macroList.add(new MacroItem(label, cmd, false));
             }
@@ -1316,10 +1208,11 @@ public class SshTerminalActivity extends AppCompatActivity {
             boolean useCustomKey = getSharedPreferences(PREF_NAME, MODE_PRIVATE)
                     .getBoolean(KEY_USE_CUSTOM_KEY, false);
 
-            if (useCustomKey && customKeyFile.exists()) {
+            if (useCustomKey) {
+                if (!customKeyFile.isFile()) throw new IOException("등록된 사용자 키가 없습니다. 키 설정에서 다시 선택하세요.");
                 printConsole("사용자 개인 키를 불러옵니다.\n");
                 targetKeyFile = customKeyFile;
-                validateKeyForSsh(targetKeyFile);
+                SshKeyFile.validate(targetKeyFile.toPath());
             } else {
                 if (!prepareDefaultKey(defaultKeyFile, generation)) return;
                 targetKeyFile = defaultKeyFile;
@@ -1333,11 +1226,25 @@ public class SshTerminalActivity extends AppCompatActivity {
             printConsole("Connecting to " + targetIp + "...\n");
 
             newSession = jsch.getSession("comma", targetIp, 22);
-            newSession.setConfig("StrictHostKeyChecking", "no");
+            newSession.setConfig("StrictHostKeyChecking", "yes");
+            SharedPreferences knownHosts = getSharedPreferences("SshKnownHosts", MODE_PRIVATE);
+            String savedKey = knownHosts.getString(targetIp, null);
+            if (savedKey != null) {
+                HostKey trusted = new HostKey(targetIp, Base64.getDecoder().decode(savedKey));
+                jsch.getHostKeyRepository().add(trusted, null);
+            }
             newSession.setServerAliveInterval(5000);
             newSession.setServerAliveCountMax(3);
             if (!assignSession(generation, newSession)) return;
-            newSession.connect(10000);
+            try {
+                newSession.connect(10000);
+            } catch (JSchUnknownHostKeyException | JSchChangedHostKeyException e) {
+                HostKey presented = newSession.getHostKey();
+                if (presented == null) throw e;
+                String fingerprint = presented.getFingerPrint(jsch);
+                runOnUiThread(() -> confirmHostKey(generation, knownHosts, savedKey, presented, fingerprint));
+                return;
+            }
 
             newChannel = (ChannelShell) newSession.openChannel("shell");
             newChannel.setPtyType("xterm-256color");
@@ -1383,10 +1290,29 @@ public class SshTerminalActivity extends AppCompatActivity {
         }
     }
 
+    private void confirmHostKey(int generation, SharedPreferences knownHosts, String savedKey,
+                                HostKey presented, String fingerprint) {
+        if (!isConnectionActive(generation) || isFinishing()) return;
+        String message = savedKey == null
+                ? "이 기기의 SSH 호스트 키 지문을 확인하세요."
+                : "이 주소의 SSH 호스트 키가 변경되었습니다. 기기에서 새 지문을 확인한 뒤 저장하세요.";
+        hostKeyDialog = new AlertDialog.Builder(this)
+                .setTitle("SSH 기기 확인")
+                .setMessage(message + "\n\n" + targetIp + "\n" + presented.getType() + " " + fingerprint)
+                .setPositiveButton("확인 후 연결", (dialog, which) -> {
+                    if (!isConnectionActive(generation)) return;
+                    knownHosts.edit().putString(targetIp, presented.getKey()).apply();
+                    connectSSH();
+                })
+                .setNegativeButton(android.R.string.cancel, (dialog, which) -> finish())
+                .setOnCancelListener(dialog -> finish())
+                .show();
+    }
+
     private boolean isTmuxControlCommand(String command) {
-        return TMUX_DETACH_COMMAND.equals(command)
-                || TMUX_CLOSE_LEGACY_COMMAND.equals(command)
-                || TMUX_CLOSE_COMMAND.equals(command);
+        return SshMacroFile.TMUX_DETACH_COMMAND.equals(command)
+                || SshMacroFile.TMUX_CLOSE_LEGACY_COMMAND.equals(command)
+                || SshMacroFile.TMUX_CLOSE_COMMAND.equals(command);
     }
 
     private synchronized boolean assignSession(int generation, Session newSession) {
@@ -1435,7 +1361,7 @@ public class SshTerminalActivity extends AppCompatActivity {
     private boolean prepareDefaultKey(File defaultKeyFile, int generation) throws Exception {
         if (defaultKeyFile.isFile()) {
             try {
-                validateKeyForSsh(defaultKeyFile);
+                SshKeyFile.validate(defaultKeyFile.toPath());
                 printConsole("저장된 기본 키를 사용합니다.\n");
                 return true;
             } catch (Exception invalidCache) {
@@ -1448,32 +1374,18 @@ public class SshTerminalActivity extends AppCompatActivity {
 
         if (!isConnectionActive(generation)) return false;
 
-        File temporaryKeyFile = new File(getFilesDir(), DEFAULT_KEY_STAGING_FILE_NAME);
-        if (temporaryKeyFile.exists() && !temporaryKeyFile.delete()) {
-            throw new Exception("이전 기본 키 임시 파일을 정리할 수 없습니다.");
-        }
-
+        Path staged = null;
         try {
             printConsole("APK 내장 기본 키 준비 중...\n");
-            try (InputStream input = getAssets().open(DEFAULT_KEY_ASSET_NAME);
-                 FileOutputStream output = new FileOutputStream(temporaryKeyFile)) {
-                copy(input, output);
+            try (InputStream input = getAssets().open(DEFAULT_KEY_ASSET_NAME)) {
+                staged = SshKeyFile.stage(input, getCacheDir().toPath());
             }
             if (!isConnectionActive(generation)) return false;
-            validateKeyForSsh(temporaryKeyFile);
-
-            if (defaultKeyFile.exists() && !defaultKeyFile.delete()) {
-                throw new Exception("기존 기본 키를 교체할 수 없습니다.");
-            }
-            if (!temporaryKeyFile.renameTo(defaultKeyFile)) {
-                throw new Exception("APK 내장 기본 키를 저장할 수 없습니다.");
-            }
+            SshKeyFile.install(staged, defaultKeyFile.toPath());
             printConsole("APK 내장 기본 키 저장 완료.\n");
             return true;
         } finally {
-            if (temporaryKeyFile.exists() && !temporaryKeyFile.delete()) {
-                Log.w(TAG, "Could not delete temporary default key file");
-            }
+            if (staged != null) discardStagedKey(staged);
         }
     }
 
@@ -1483,45 +1395,6 @@ public class SshTerminalActivity extends AppCompatActivity {
         boolean defaultDeleted = !defaultKeyFile.exists() || defaultKeyFile.delete();
         boolean stagingDeleted = !stagingFile.exists() || stagingFile.delete();
         return defaultDeleted && stagingDeleted;
-    }
-
-    private void validateKeyForSsh(File keyFile) throws Exception {
-        readAndValidateKey(keyFile);
-        JSch validator = new JSch();
-        validator.addIdentity(keyFile.getAbsolutePath());
-        validator.removeAllIdentity();
-    }
-
-    private void readAndValidateKey(File targetKeyFile) throws Exception {
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        try (FileInputStream input = new FileInputStream(targetKeyFile)) {
-            copy(input, bytes);
-        }
-        if (bytes.size() == 0) throw new Exception("키 파일을 읽을 수 없습니다.");
-
-        String keyContent = new String(bytes.toByteArray(), StandardCharsets.UTF_8);
-
-        if (keyContent.contains("PuTTY-User-Key-File")) {
-            throw new Exception("""
-                    ❌ 선택된 파일은 PuTTY(.ppk) 전용 파일입니다.
-                    안드로이드 앱은 OpenSSH 형식(PEM)만 지원합니다.
-
-                    PC의 PuTTYgen을 사용하여 [Conversions] -> [Export OpenSSH key]
-                    로 변환한 파일을 서버에 업로드하거나 앱에 등록해주세요!""");
-        }
-        if (keyContent.trim().startsWith("<")
-                || keyContent.toLowerCase(Locale.ROOT).contains("<!doctype html>")) {
-            throw new Exception("""
-                    ❌ 기본 키 대신 웹페이지(HTML) 내용이 발견되었습니다.
-                    APK에 id_rsa.pem 파일이 올바르게 포함되었는지 확인해주세요.""");
-        }
-
-        if (!keyContent.endsWith("\n")) {
-            keyContent += "\n";
-            try (FileOutputStream fos = new FileOutputStream(targetKeyFile)) {
-                fos.write(keyContent.getBytes(StandardCharsets.UTF_8));
-            }
-        }
     }
 
     private void sendCommand(String cmd) {
@@ -1628,13 +1501,6 @@ public class SshTerminalActivity extends AppCompatActivity {
                 }
             });
         }
-    }
-
-    private static void copy(InputStream input, OutputStream output) throws Exception {
-        byte[] buffer = new byte[4096];
-        int length;
-        while ((length = input.read(buffer)) != -1) output.write(buffer, 0, length);
-        output.flush();
     }
 
     private void resetAnsiState() {
@@ -1841,9 +1707,11 @@ public class SshTerminalActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        if (hostKeyDialog != null) hostKeyDialog.dismiss();
         disconnectCurrentConnection();
         connectionExecutor.shutdownNow();
         commandExecutor.shutdownNow();
+        fileImportExecutor.shutdownNow();
         tmuxStateExecutor.shutdownNow();
         super.onDestroy();
     }
