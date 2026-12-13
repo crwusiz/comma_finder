@@ -117,6 +117,8 @@ public class LocalWebActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // A normal finish (including Back) sends this result. Process death sends RESULT_CANCELED.
+        setResult(RESULT_OK);
         externalBrowserLauncher = new ExternalBrowserLauncher(this);
         if (savedInstanceState != null) externalBrowserLauncher.restoreState(savedInstanceState);
         try {

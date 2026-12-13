@@ -3,6 +3,7 @@ package com.commafinder;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
@@ -107,6 +108,9 @@ public class MainActivity extends AppCompatActivity {
     private boolean resumed;
     private int pendingScanPort;
     private String pendingDeviceIp;
+    private String launchedWebIp;
+    private boolean launchedWebRetry;
+    private String pendingWebRetryIp;
     private boolean autoConnectSingleResult;
     private boolean locationRequestInFlight;
     private boolean localNetworkRequestInFlight;
@@ -145,6 +149,9 @@ public class MainActivity extends AppCompatActivity {
                 }
                 detectIP();
             });
+    private final ActivityResultLauncher<Intent> webLauncher =
+            registerForActivityResult(new ActivityResultContracts.StartActivityForResult(),
+                    result -> onWebClosed(result.getResultCode()));
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -154,6 +161,9 @@ public class MainActivity extends AppCompatActivity {
         if (savedInstanceState != null) {
             pendingScanPort = savedInstanceState.getInt("pendingScanPort");
             pendingDeviceIp = savedInstanceState.getString("pendingDeviceIp");
+            launchedWebIp = savedInstanceState.getString("launchedWebIp");
+            launchedWebRetry = savedInstanceState.getBoolean("launchedWebRetry");
+            pendingWebRetryIp = savedInstanceState.getString("pendingWebRetryIp");
             autoConnectSingleResult = savedInstanceState.getBoolean("autoConnectSingleResult");
             locationRequestInFlight = savedInstanceState.getBoolean("locationRequestInFlight");
             localNetworkRequestInFlight = savedInstanceState.getBoolean("localNetworkRequestInFlight");
@@ -170,7 +180,7 @@ public class MainActivity extends AppCompatActivity {
         buildUI();
         if (!foundIps.isEmpty()) {
             renderFoundDevices();
-            setStatus(getString(R.string.scan_result_count, foundIps.size()), COLOR_PRIMARY, COLOR_PRIMARY_DARK);
+            showResultCount();
             progressBar.setProgress(progressBar.getMax());
         }
 
@@ -252,6 +262,7 @@ public class MainActivity extends AppCompatActivity {
         intent.setAction(null);
         pendingScanPort = 7000;
         pendingDeviceIp = null;
+        clearWebLaunch();
         autoConnectSingleResult = false;
         return true;
     }
@@ -260,6 +271,9 @@ public class MainActivity extends AppCompatActivity {
     protected void onSaveInstanceState(@NonNull Bundle outState) {
         outState.putInt("pendingScanPort", scanning ? currentPort : pendingScanPort);
         outState.putString("pendingDeviceIp", pendingDeviceIp);
+        outState.putString("launchedWebIp", launchedWebIp);
+        outState.putBoolean("launchedWebRetry", launchedWebRetry);
+        outState.putString("pendingWebRetryIp", pendingWebRetryIp);
         outState.putBoolean("autoConnectSingleResult", autoConnectSingleResult);
         outState.putBoolean("locationRequestInFlight", locationRequestInFlight);
         outState.putBoolean("localNetworkRequestInFlight", localNetworkRequestInFlight);
@@ -726,6 +740,7 @@ public class MainActivity extends AppCompatActivity {
     private void startScan(int targetPort) {
         pendingScanPort = targetPort;
         pendingDeviceIp = null;
+        clearWebLaunch();
         autoConnectSingleResult = true;
         detectIP();
     }
@@ -733,11 +748,23 @@ public class MainActivity extends AppCompatActivity {
     private void continuePendingAction() {
         if (!resumed || scanning || locationRequestInFlight
                 || localNetworkRequestInFlight || waitingForLocalNetworkSettings) return;
+        if (pendingWebRetryIp != null) {
+            String ip = pendingWebRetryIp;
+            pendingWebRetryIp = null;
+            if (!canOpenFoundDevice(ip, LocalWebTarget.PORT)) return;
+            if (!LocalNetworkPermission.isGranted(this)) {
+                showLocalNetworkPermissionRequired();
+                return;
+            }
+            appendLog(getString(R.string.web_reconnecting), COLOR_INFO);
+            launchWeb(ip, true);
+            return;
+        }
         if (pendingDeviceIp != null) {
             String ip = pendingDeviceIp;
             pendingDeviceIp = null;
             if (LocalNetworkPermission.isGranted(this)) {
-                setStatus(getString(R.string.scan_result_count, foundIps.size()), COLOR_PRIMARY, COLOR_PRIMARY_DARK);
+                showResultCount();
                 openFoundDevice(ip, currentPort);
             }
             return;
@@ -825,6 +852,7 @@ public class MainActivity extends AppCompatActivity {
 
     private void clearStaleNetworkResults() {
         pendingDeviceIp = null;
+        clearWebLaunch();
         if (!scanning && foundIps.isEmpty()) return;
         cancelScan(false);
         foundIps.clear();
@@ -880,10 +908,14 @@ public class MainActivity extends AppCompatActivity {
         setButtonGradient(btnScan22, "#183548", "#102431", "#3F789A", COLOR_TEXT);
     }
 
+    private void showResultCount() {
+        setStatus(getString(R.string.scan_result_count, foundIps.size()), COLOR_PRIMARY, COLOR_PRIMARY_DARK);
+    }
+
     private void onFound(List<String> ips) {
         foundIps.clear();
         foundIps.addAll(ips);
-        setStatus(getString(R.string.scan_result_count, foundIps.size()), COLOR_PRIMARY, COLOR_PRIMARY_DARK);
+        showResultCount();
         renderFoundDevices();
         progressBar.setProgress(progressBar.getMax());
         resetScanButtons();
@@ -929,7 +961,8 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private boolean canOpenFoundDevice(String ip, int port) {
-        if (!resumed || scanning || pendingScanPort != 0 || port != currentPort || !foundIps.contains(ip)) return false;
+        if (!resumed || isFinishing() || launchedWebIp != null || scanning
+                || pendingScanPort != 0 || port != currentPort || !foundIps.contains(ip)) return false;
         if (networkHandle == activeNetworkHandle()) return true;
         clearStaleNetworkResults();
         detectIP();
@@ -947,15 +980,56 @@ public class MainActivity extends AppCompatActivity {
             }
             return;
         }
-        if (port == 7000) {
-            Intent intent = new Intent(this, LocalWebActivity.class);
-            intent.putExtra(LocalWebActivity.EXTRA_IP, ip);
-            startActivity(intent);
+        if (port == LocalWebTarget.PORT) {
+            launchWeb(ip, false);
         } else if (port == 22) {
             Intent intent = new Intent(MainActivity.this, SshTerminalActivity.class);
             intent.putExtra("IP", ip);
             startActivity(intent);
         }
+    }
+
+    private void launchWeb(String ip, boolean retry) {
+        launchedWebIp = ip;
+        launchedWebRetry = retry;
+        pendingWebRetryIp = null;
+        Intent intent = new Intent(this, LocalWebActivity.class);
+        intent.putExtra(LocalWebActivity.EXTRA_IP, ip);
+        try {
+            webLauncher.launch(intent);
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            clearWebLaunch();
+            showWebLaunchFailure();
+        }
+    }
+
+    private void onWebClosed(int resultCode) {
+        String ip = launchedWebIp;
+        boolean wasRetry = launchedWebRetry;
+        clearWebLaunch();
+        if (ip == null || isFinishing()) return;
+        if (resultCode != RESULT_CANCELED) {
+            showResultCount();
+            return;
+        }
+        if (wasRetry) {
+            showWebLaunchFailure();
+            return;
+        }
+        // Activity results may arrive before onResume. Recheck the network before retrying.
+        pendingWebRetryIp = ip;
+        if (resumed) detectIP();
+    }
+
+    private void clearWebLaunch() {
+        launchedWebIp = null;
+        launchedWebRetry = false;
+        pendingWebRetryIp = null;
+    }
+
+    private void showWebLaunchFailure() {
+        setStatus(getString(R.string.web_launch_failed), COLOR_ERROR, "#3B201D");
+        appendLog(getString(R.string.web_launch_help), COLOR_ERROR);
     }
 
     private void showLocalNetworkPermissionRequired() {

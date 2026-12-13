@@ -54,9 +54,11 @@
             </intent-filter>
         </activity>
 
+        <!-- WebView provider updates can terminate every process that loaded it. -->
         <activity
             android:name=".LocalWebActivity"
             android:exported="false"
+            android:process=":web"
             android:configChanges="orientation|screenSize|screenLayout" />
 
         <activity

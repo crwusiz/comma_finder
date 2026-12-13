@@ -25,6 +25,9 @@
     <string name="local_web_browser">외부 브라우저</string>
     <string name="local_web_loading">연결 중…</string>
     <string name="local_web_connected">연결됨</string>
+    <string name="web_reconnecting">웹 화면이 예기치 않게 닫혀 같은 기기에 다시 연결합니다.</string>
+    <string name="web_launch_failed">웹 화면 열기 실패</string>
+    <string name="web_launch_help">IP를 눌러 다시 연결하거나 길게 눌러 외부 브라우저를 선택하세요.</string>
     <string name="local_web_failed">웹페이지 연결 실패</string>
     <string name="local_web_retry">다시 시도</string>
     <string name="local_web_invalid_address">올바른 로컬 기기 주소가 아닙니다.</string>
