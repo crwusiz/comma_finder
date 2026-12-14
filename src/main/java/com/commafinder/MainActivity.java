@@ -3,7 +3,6 @@ package com.commafinder;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.AlertDialog;
-import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
@@ -97,6 +96,8 @@ public class MainActivity extends AppCompatActivity {
     private int updateCheckGeneration;
     private AppUpdater appUpdater;
     private ExternalBrowserLauncher externalBrowserLauncher;
+    private FrameLayout finderContent;
+    private LocalWebScreen webScreen;
     private final ActivityResultLauncher<Intent> installPermissionLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
                 if (appUpdater != null) appUpdater.onPermissionResult();
@@ -149,14 +150,21 @@ public class MainActivity extends AppCompatActivity {
                 }
                 detectIP();
             });
-    private final ActivityResultLauncher<Intent> webLauncher =
-            registerForActivityResult(new ActivityResultContracts.StartActivityForResult(),
-                    result -> onWebClosed(result.getResultCode()));
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         externalBrowserLauncher = new ExternalBrowserLauncher(this);
+        // Keep one Activity and one window, even when the display changes size while browsing.
+        FrameLayout window = new FrameLayout(this);
+        finderContent = new FrameLayout(this);
+        FrameLayout webContent = new FrameLayout(this);
+        webContent.setVisibility(View.GONE);
+        window.addView(finderContent);
+        window.addView(webContent);
+        setContentView(window);
+        webScreen = new LocalWebScreen(this, webContent, externalBrowserLauncher,
+                () -> onWebClosed(false), () -> onWebClosed(true));
         if (savedInstanceState != null) externalBrowserLauncher.restoreState(savedInstanceState);
         if (savedInstanceState != null) {
             pendingScanPort = savedInstanceState.getInt("pendingScanPort");
@@ -182,6 +190,15 @@ public class MainActivity extends AppCompatActivity {
             renderFoundDevices();
             showResultCount();
             progressBar.setProgress(progressBar.getMax());
+        }
+        if (launchedWebIp != null) {
+            if (currentPort == LocalWebTarget.PORT && foundIps.contains(launchedWebIp)
+                    && networkHandle == activeNetworkHandle()) {
+                finderContent.setVisibility(View.GONE);
+                webScreen.show(launchedWebIp, savedInstanceState);
+            } else {
+                clearWebLaunch();
+            }
         }
 
         appUpdater = new AppUpdater(this, new AppUpdater.Listener() {
@@ -222,6 +239,7 @@ public class MainActivity extends AppCompatActivity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        webScreen.setResumed(true);
         if (waitingForLocalNetworkSettings) {
             waitingForLocalNetworkSettings = false;
             if (!LocalNetworkPermission.isGranted(this)) {
@@ -243,6 +261,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onPause() {
         resumed = false;
+        webScreen.setResumed(false);
         appUpdater.pause();
         super.onPause();
     }
@@ -274,6 +293,7 @@ public class MainActivity extends AppCompatActivity {
         outState.putString("launchedWebIp", launchedWebIp);
         outState.putBoolean("launchedWebRetry", launchedWebRetry);
         outState.putString("pendingWebRetryIp", pendingWebRetryIp);
+        webScreen.saveState(outState);
         outState.putBoolean("autoConnectSingleResult", autoConnectSingleResult);
         outState.putBoolean("locationRequestInFlight", locationRequestInFlight);
         outState.putBoolean("localNetworkRequestInFlight", localNetworkRequestInFlight);
@@ -289,6 +309,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        if (webScreen != null) webScreen.hide();
         if (appUpdater != null) appUpdater.destroy();
         if (externalBrowserLauncher != null) externalBrowserLauncher.destroy();
         cancelScan(false);
@@ -495,7 +516,8 @@ public class MainActivity extends AppCompatActivity {
             return insets;
         });
 
-        setContentView(root);
+        finderContent.removeAllViews();
+        finderContent.addView(root);
     }
 
     private void refreshNetwork() {
@@ -993,22 +1015,16 @@ public class MainActivity extends AppCompatActivity {
         launchedWebIp = ip;
         launchedWebRetry = retry;
         pendingWebRetryIp = null;
-        Intent intent = new Intent(this, LocalWebActivity.class);
-        intent.putExtra(LocalWebActivity.EXTRA_IP, ip);
-        try {
-            webLauncher.launch(intent);
-        } catch (ActivityNotFoundException | SecurityException unavailable) {
-            clearWebLaunch();
-            showWebLaunchFailure();
-        }
+        finderContent.setVisibility(View.GONE);
+        webScreen.show(ip, null);
     }
 
-    private void onWebClosed(int resultCode) {
+    private void onWebClosed(boolean disconnected) {
         String ip = launchedWebIp;
         boolean wasRetry = launchedWebRetry;
         clearWebLaunch();
         if (ip == null || isFinishing()) return;
-        if (resultCode != RESULT_CANCELED) {
+        if (!disconnected) {
             showResultCount();
             return;
         }
@@ -1016,12 +1032,16 @@ public class MainActivity extends AppCompatActivity {
             showWebLaunchFailure();
             return;
         }
-        // Activity results may arrive before onResume. Recheck the network before retrying.
+        // Bindings can die in the background. Recheck the network when the app is visible.
         pendingWebRetryIp = ip;
         if (resumed) detectIP();
     }
 
     private void clearWebLaunch() {
+        if (launchedWebIp != null) {
+            webScreen.hide();
+            finderContent.setVisibility(View.VISIBLE);
+        }
         launchedWebIp = null;
         launchedWebRetry = false;
         pendingWebRetryIp = null;

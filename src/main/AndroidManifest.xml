@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
@@ -46,6 +47,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:configChanges="orientation|screenSize|screenLayout"
             android:windowSoftInputMode="adjustPan">
             <intent-filter>
@@ -54,12 +56,12 @@
             </intent-filter>
         </activity>
 
-        <!-- WebView provider updates can terminate every process that loaded it. -->
-        <activity
-            android:name=".LocalWebActivity"
+        <!-- The page stays in MainActivity's window while WebView runs separately on API 30+. -->
+        <service
+            android:name=".LocalWebService"
             android:exported="false"
             android:process=":web"
-            android:configChanges="orientation|screenSize|screenLayout" />
+            tools:targetApi="30" />
 
         <activity
             android:name=".SshTerminalActivity"
